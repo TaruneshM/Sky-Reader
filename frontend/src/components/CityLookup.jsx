@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import { WeatherIcon } from "../utils/weatherIcons";
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+import { API_BASE_URL } from "../utils/apiBase";
 
 export default function CityLookup({ onConsultAgent }) {
   const [location, setLocation] = useState("Dehradun");
@@ -50,7 +50,7 @@ export default function CityLookup({ onConsultAgent }) {
 
     try {
       const response = await fetch(
-        `${API_BASE_URL}/weather?location=${encodeURIComponent(loc)}`
+        `${API_BASE_URL}/api/weather?location=${encodeURIComponent(loc)}`
       );
 
       const data = await response.json();
@@ -75,7 +75,7 @@ export default function CityLookup({ onConsultAgent }) {
       setLookupLoading(true);
       try {
         const response = await fetch(
-          `${API_BASE_URL}/weather?location=Dehradun`
+          `${API_BASE_URL}/api/weather?location=Dehradun`
         );
         const data = await response.json();
         if (!ignore && response.ok) {

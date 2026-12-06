@@ -13,3 +13,5 @@ services:
         sync: false
       - key: NEON_DATABASE_URL
         sync: false
+      - key: SKYREADER_CORS_ORIGINS
+        value: https://sky-reader-mauve.vercel.app

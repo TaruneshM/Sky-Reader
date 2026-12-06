@@ -12,12 +12,12 @@ import TermsModal from "./components/TermsModal";
 import CustomCursor from "./components/CustomCursor";
 import { WEATHER_SCENES } from "./utils/weatherAtmosphere";
 import { createAuthSession } from "./utils/authSession";
+import { API_BASE_URL } from "./utils/apiBase";
 import { createConversations } from "./utils/conversations";
 import { createChatThreads } from "./utils/chatThreads";
 import { local, readStorage, session as tabStorage, writeStorage } from "./utils/browserStorage";
 import "./App.css";
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const ATMOSPHERE_KEY = "skyreader_atmosphere_mode";
 
 export default function App() {

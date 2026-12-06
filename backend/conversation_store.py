@@ -1,4 +1,4 @@
-"""SQLite storage for server-verified planner state. No chat transcript or bearer token is stored here."""
+"""Owner-scoped persistence for server-verified planner state."""
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -156,11 +156,14 @@ def save_thread(credentials: Credentials, thread_id: str, revision: int, state: 
             raise ThreadConflict(row["revision"])
         if row["schema_version"] != state.schema_version:
             raise IncompatibleState
-        conn.execute(
-            """UPDATE conversation_threads SET state_json = ?, revision = revision + 1,
-                updated_at = ?, expires_at = ? WHERE id = ?""",
-            (state.model_dump_json(), now, now + THREAD_LIFETIME, thread_id),
+        updated = conn.execute(
+            f"""UPDATE conversation_threads SET state_json = ?, revision = revision + 1,
+                updated_at = ?, expires_at = ? WHERE id = ? AND {_owner_column(owner)} = ? AND revision = ?""",
+            (state.model_dump_json(), now, now + THREAD_LIFETIME, thread_id, owner[1], revision),
         )
+        if updated.rowcount != 1:
+            latest = _thread(conn, owner, thread_id, now)
+            raise ThreadConflict(latest["revision"])
     return revision + 1
 
 

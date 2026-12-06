@@ -1,5 +1,4 @@
 import logging
-import os
 import re
 import time
 from collections import Counter, deque
@@ -13,7 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field
 
-try:
+if __package__ != "backend":
     from weather.service import (
         geocode_location,
         get_current_weather,
@@ -31,6 +30,7 @@ try:
     from evidence.hallucination_controller import HallucinationController
     from evidence.explanation_engine import ExplanationEngine
     from database import (
+        DatabaseUnavailable, get_neon_url,
         init_db,
         register_with_session,
         RegistrationRejected,
@@ -39,7 +39,7 @@ try:
         get_user_by_session_token,
         delete_session,
     )
-except ImportError:
+else:
     from backend.weather.service import (
         geocode_location,
         get_current_weather,
@@ -57,6 +57,7 @@ except ImportError:
     from backend.evidence.hallucination_controller import HallucinationController
     from backend.evidence.explanation_engine import ExplanationEngine
     from backend.database import (
+        DatabaseUnavailable, get_neon_url,
         init_db,
         register_with_session,
         RegistrationRejected,
@@ -69,8 +70,10 @@ except ImportError:
 
 if __package__ == "backend":
     from . import conversation_store as thread_store
+    from .deployment import cors_origins, is_hosted, positive_int_setting
 else:
     import conversation_store as thread_store
+    from deployment import cors_origins, is_hosted, positive_int_setting
 
 
 app = FastAPI(
@@ -82,7 +85,9 @@ app = FastAPI(
 
 @app.on_event("startup")
 def on_startup():
-    init_db()
+    # PostgreSQL initializes on first use. Liveness and JSON errors work during outages.
+    if not is_hosted() and not get_neon_url():
+        init_db()
 
 
 class UserRegisterRequest(BaseModel):
@@ -112,17 +117,18 @@ class AuthResponse(BaseModel):
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "https://sky-reader-mauve.vercel.app",
-    ],
-    allow_origin_regex=r"(http://(localhost|127\.0\.0\.1):51\d\d|https://.*\.vercel\.app)",
+    allow_origins=cors_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type", "X-Guest-Session"],
     expose_headers=["X-Thread-Revision"],
 )
+
+
+@app.exception_handler(DatabaseUnavailable)
+async def database_unavailable(request: Request, error: DatabaseUnavailable):
+    return JSONResponse(status_code=503, content={"detail": "Database temporarily unavailable."},
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.exception_handler(RequestValidationError)
@@ -193,6 +199,8 @@ def register_endpoint(request: UserRegisterRequest, response: Response):
         user_data, token = register_with_session(request.email, request.password, request.name or "")
     except RegistrationRejected:
         raise HTTPException(status_code=400, detail="Registration could not be completed.") from None
+    except DatabaseUnavailable:
+        raise
     except Exception:
         logger.error("Account registration failed category=internal_application_error")
         raise HTTPException(status_code=500, detail="Registration could not be completed.") from None
@@ -225,7 +233,8 @@ def logout_endpoint(authorization: Optional[str] = Header(None)):
     return {"message": "Logged out successfully"}
 
 
-@app.get("/weather", response_model=WeatherResponse)
+@app.get("/api/weather", response_model=WeatherResponse)
+@app.get("/weather", response_model=WeatherResponse, include_in_schema=False)
 async def weather(location: str):
 
     place = await geocode_location(location)
@@ -335,8 +344,8 @@ class ChatRateLimit:
 
 
 chat_rate_limit = ChatRateLimit(
-    int(os.getenv("SKYREADER_CHAT_REQUESTS_PER_IP_PER_MINUTE", "12")),
-    int(os.getenv("SKYREADER_CHAT_REQUESTS_PER_MINUTE", "60")),
+    positive_int_setting("SKYREADER_CHAT_REQUESTS_PER_IP_PER_MINUTE", 12),
+    positive_int_setting("SKYREADER_CHAT_REQUESTS_PER_MINUTE", 60),
 )
 
 
@@ -484,7 +493,7 @@ async def agent_chat(request: AgentChatRequest, http_request: Request, response:
             log_chat_metrics(token_usage, started)
             answer.token_usage = token_usage
         return answer
-    except HTTPException:
+    except (HTTPException, DatabaseUnavailable):
         raise
     except RequestFailure as error:
         metrics = error.metrics or {}
@@ -582,7 +591,8 @@ async def evidence_summary_endpoint(location: str):
     }
 
 
-@app.get("/health")
+@app.get("/api/health")
+@app.get("/health", include_in_schema=False)
 def health():
     return {
         "status": "ok",
@@ -592,31 +602,29 @@ def health():
 
 @app.get("/api/diag")
 async def diag(location: str = "Dehradun"):
-    import traceback
+    if is_hosted():
+        raise HTTPException(status_code=404, detail="Not Found")
     out = {}
     try:
         place = await geocode_location(location)
         out["geocode"] = place
         if not place:
             return out
-    except Exception as e:
-        out["geocode_error"] = str(e)
-        out["geocode_tb"] = traceback.format_exc()
+    except Exception:
+        out["geocode_error"] = "Geocoding unavailable"
         return out
 
     try:
         current = await get_current_weather(place["latitude"], place["longitude"])
         out["current_sample"] = {k: v for k, v in current.items() if k != "hourly"}
-    except Exception as e:
-        out["current_error"] = str(e)
-        out["current_tb"] = traceback.format_exc()
+    except Exception:
+        out["current_error"] = "Current weather unavailable"
         return out
 
     try:
         hourly = await get_hourly_forecast(place["latitude"], place["longitude"])
         out["hourly_keys"] = list(hourly.keys())
-    except Exception as e:
-        out["hourly_error"] = str(e)
-        out["hourly_tb"] = traceback.format_exc()
+    except Exception:
+        out["hourly_error"] = "Hourly forecast unavailable"
 
     return out

@@ -90,7 +90,7 @@ async function mountApp(t, initialPath, { account = false, request } = {}) {
 
   t.mock.method(globalThis, "fetch", async (url, options) => {
     if (typeof request === "function") {
-      return request(new URL(url), options);
+      return request(new URL(url, window.location.href), options);
     }
     if (url.toString().includes("/api/auth/me")) {
       if (account) {

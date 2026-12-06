@@ -5,20 +5,18 @@ import os
 import re
 import time
 import unicodedata
-from pathlib import Path
 from uuid import uuid4
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
-from dotenv import load_dotenv
 from groq import AsyncGroq
 
-# Load environment variables securely from backend/.env or root .env
-_env_file = Path(__file__).resolve().parent.parent / ".env"
-if _env_file.exists():
-    load_dotenv(dotenv_path=_env_file)
+if __package__ == "backend.agent":
+    from ..deployment import load_local_environment
 else:
-    load_dotenv()
+    from deployment import load_local_environment
+
+load_local_environment()
 
 try:
     from backend.llm_gateway.gateway import Gateway, Request
