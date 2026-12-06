@@ -1,5 +1,5 @@
 {
   "rewrites": [
-    { "source": "/(.*)", "destination": "/index.html" }
+    { "source": "/((?!@|src/|node_modules/|assets/|.*\\.).*)", "destination": "/index.html" }
   ]
 }

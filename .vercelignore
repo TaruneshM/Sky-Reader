@@ -1,0 +1,16 @@
+**/.env*
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/venv/
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/node_modules/
+frontend/dist/
+backend/evaluation/
+backend/tests/
+backend/test_*.py
+report_assets/
+*.pdf
+*.zip

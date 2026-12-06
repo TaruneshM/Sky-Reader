@@ -3,18 +3,17 @@ import os
 import hashlib
 import secrets
 import json
-import logging
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 from typing import Optional, Dict, Any
 
-# Load environment variables from .env if present
-try:
-    from dotenv import load_dotenv
-    load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
-    load_dotenv(os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env"))
-except ImportError:
-    pass
+if __package__:
+    from .deployment import is_hosted, load_local_environment
+else:
+    from deployment import is_hosted, load_local_environment
+
+load_local_environment()
 
 try:
     import psycopg2
@@ -23,7 +22,8 @@ try:
 except ImportError:
     PSYCOPG2_AVAILABLE = False
 
-logger = logging.getLogger("skyreader.database")
+_schema_lock = Lock()
+_pg_schema_ready = False
 DB_PATH = os.path.join(os.path.dirname(__file__), "skyreader.db")
 DEMO_EMAIL = "explorer@skyreader.ai"
 DUMMY_PASSWORD_HASH = "0" * 32 + "$" + "0" * 64
@@ -31,6 +31,10 @@ DUMMY_PASSWORD_HASH = "0" * 32 + "$" + "0" * 64
 
 class RegistrationRejected(ValueError):
     pass
+
+
+class DatabaseUnavailable(Exception):
+    """Safe boundary for database configuration, connection and transaction errors."""
 
 
 def get_neon_url() -> Optional[str]:
@@ -54,12 +58,14 @@ def is_neon_enabled() -> bool:
 
 
 def get_db_type() -> str:
-    """Returns 'neon-postgres' or 'sqlite' depending on configuration."""
-    return "neon-postgres" if is_neon_enabled() else "sqlite"
+    """Describe the configured engine, independent of connectivity."""
+    if is_neon_enabled():
+        return "neon-postgres"
+    return "unavailable" if is_hosted() or get_neon_url() else "sqlite"
 
 
 def demo_enabled() -> bool:
-    return os.getenv("SKYREADER_ENABLE_DEMO", "").strip() == "1"
+    return not is_hosted() and os.getenv("SKYREADER_ENABLE_DEMO", "").strip() == "1"
 
 
 class PostgresCursorWrapper:
@@ -78,7 +84,10 @@ class PostgresCursorWrapper:
 
         # Replace '?' parameter placeholders with '%s' for psycopg2
         pg_sql = sql.replace("?", "%s")
-        self._cur.execute(pg_sql, params)
+        try:
+            self._cur.execute(pg_sql, params)
+        except psycopg2.Error:
+            raise DatabaseUnavailable() from None
         return self
 
     def fetchone(self):
@@ -103,7 +112,10 @@ class PostgresConnectionWrapper:
         self._conn = raw_conn
 
     def cursor(self):
-        return PostgresCursorWrapper(self._conn.cursor(cursor_factory=RealDictCursor))
+        try:
+            return PostgresCursorWrapper(self._conn.cursor(cursor_factory=RealDictCursor))
+        except psycopg2.Error:
+            raise DatabaseUnavailable() from None
 
     def execute(self, sql: str, params=()):
         cur = self.cursor()
@@ -111,10 +123,16 @@ class PostgresConnectionWrapper:
         return cur
 
     def commit(self):
-        self._conn.commit()
+        try:
+            self._conn.commit()
+        except psycopg2.Error:
+            raise DatabaseUnavailable() from None
 
     def rollback(self):
-        self._conn.rollback()
+        try:
+            self._conn.rollback()
+        except psycopg2.Error:
+            raise DatabaseUnavailable() from None
 
     def close(self):
         self._conn.close()
@@ -124,24 +142,46 @@ class PostgresConnectionWrapper:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if exc_type is not None:
-            self._conn.rollback()
+            self.rollback()
         else:
-            self._conn.commit()
+            self.commit()
 
 
-def get_db_connection():
-    """Returns an active database connection (Neon PostgreSQL if configured, else SQLite)."""
+def _connect():
     neon_url = get_neon_url()
-    if neon_url and PSYCOPG2_AVAILABLE:
+    if neon_url:
+        if not PSYCOPG2_AVAILABLE or not neon_url.startswith("postgresql://"):
+            raise DatabaseUnavailable()
         try:
-            raw = psycopg2.connect(neon_url)
-            return PostgresConnectionWrapper(raw)
-        except Exception as err:
-            logger.warning("Failed to connect to Neon PostgreSQL (%s). Falling back to SQLite.", err)
-
+            params = psycopg2.extensions.parse_dsn(neon_url)
+            if is_hosted():
+                hosts = params.get("host", "").split(",")
+                if (any(not h or h.startswith(("/", "@")) for h in hosts) or not params.get("dbname")
+                        or params.get("sslmode") not in {"require", "verify-ca", "verify-full"}):
+                    raise DatabaseUnavailable()
+            return PostgresConnectionWrapper(psycopg2.connect(neon_url, connect_timeout=5))
+        except (psycopg2.Error, ValueError):
+            raise DatabaseUnavailable() from None
+    if is_hosted():
+        raise DatabaseUnavailable()
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def get_db_connection():
+    global _pg_schema_ready
+    conn = _connect()
+    if isinstance(conn, PostgresConnectionWrapper) and not _pg_schema_ready:
+        try:
+            with _schema_lock:
+                if not _pg_schema_ready:
+                    _initialize_schema(conn)
+                    _pg_schema_ready = True
+        except Exception:
+            conn.close()
+            raise
     return conn
 
 
@@ -167,13 +207,20 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 def init_db():
-    """Initializes database tables for Neon PostgreSQL or SQLite."""
-    conn = get_db_connection()
+    """Initialize a local database explicitly, including from the development CLI."""
+    with closing(_connect()) as conn:
+        _initialize_schema(conn)
+
+
+def _initialize_schema(conn):
     is_pg = isinstance(conn, PostgresConnectionWrapper)
 
+    cur = conn.cursor()
     try:
-        cur = conn.cursor()
         if is_pg:
+            # Concurrent cold starts can race even with CREATE TABLE IF NOT EXISTS.
+            cur.execute("SET LOCAL lock_timeout = '5s'")
+            cur.execute("SELECT pg_advisory_xact_lock(741533812)")
             cur.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id SERIAL PRIMARY KEY,
@@ -289,7 +336,7 @@ def init_db():
 
         conn.commit()
     finally:
-        conn.close()
+        cur.close()
 
 
 def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:

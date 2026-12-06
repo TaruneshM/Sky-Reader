@@ -70,7 +70,7 @@ async function mount(t, pathname, { account = false, guest = false, sessions = [
 
   t.mock.method(globalThis, "fetch", async (url, options) => {
     assert.equal(typeof request, "function", `Unexpected offline request to ${url}`);
-    return request(new URL(url), options);
+    return request(new URL(url, window.location.href), options);
   });
 
   const container = document.querySelector("#root");
@@ -308,7 +308,7 @@ test("dashboard consultation starts a clean thread and pending replies follow it
     guest: true, sessions: [thread("older")],
     request: (url, options) => {
       switch (url.pathname) {
-        case "/weather":
+        case "/api/weather":
           return json({ location: { name: "Dehradun" }, current: {
             temperature: 20, weather_code: 0, condition: "Clear", humidity: 50, wind_speed: 2,
           } });
